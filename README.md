@@ -33,14 +33,17 @@ at a time, a frozen referee measures it, and only real, quality-preserving speed
 Discarded experiments are kept on `discarded/*` branches: an FP8 GEMV retune, a fused split-key attention kernel, three designs
 for reading each expert once across draft tokens (all slower: expert time is latency/dequant-bound on this GPU), and more.
 
-## Where we stand
-![vs vLLM](launch/charts/02_vs_vllm.png)
+## Matched RTX benchmarks
 
-- **One forward pass costs about the same as vLLM's** (~10 ms) on this GPU family.
-- **Ours with DSpark: 102–140 tok/s by workload (124.0 overall).** Same card, a C++/CUDA engine (ninfer, ~4-bit weights) reports 156 plain / 207 with DSpark.
-- **vLLM + DSpark reaches 196–407 tok/s** (community measurement, [hyudryu/Inkling-2-Mini-2xRTXPro6000](https://github.com/hyudryu/Inkling-2-Mini-2xRTXPro6000),
-  Workstation Edition, different prompts). Our speculative step overhead is the remaining gap. This is **not yet a same-machine head-to-head**.
-- Not covered by our benchmark (yet): prefill speed, long context, many concurrent users.
+![Batch-one first-token latency and decode throughput](launch/charts/02_vs_vllm.png)
+
+On one RTX PRO 6000 Blackwell Server Edition, both engines ran seven held-out workloads with the same Inkling 2 Mini checkpoint and greedy decoding. Tiled native prefill reached the first token at 4K in **851 ms**, compared with **216 ms** for vLLM + DSpark. Decode throughput was **155.67 vs. 261.38 tok/s**. Both engines passed 12/12 regression checks.
+
+![P95 first-token latency and full response for cached tool turns](launch/charts/07_cached_tool_turns.png)
+
+With three concurrent requests and full prefix reuse, 64K tool follow-ups reached the first token at **601 ms p95** for native and **95 ms p95** for vLLM. Both passed all 21 steady retrieval checks at each of 8K, 32K, and 64K. These synthetic streaming measurements use the engine interfaces directly. Production task completion and HTTP reliability are still being validated.
+
+The original climb above uses its original referee. The measured configurations, workload lengths, and timing samples for these newer results are in [the chart data](launch/rtx_matched_results.json). Regenerate the two charts with `python launch/matched_charts.py`.
 
 <p><img src="launch/charts/04_kernels.png" width="49%"> <img src="launch/charts/06_breakdown.png" width="49%"></p>
 <p><img src="launch/charts/05_dspark.png" width="49%"> <img src="launch/charts/03_hours.png" width="49%"></p>

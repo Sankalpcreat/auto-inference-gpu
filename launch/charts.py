@@ -9,6 +9,8 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.ticker import FixedLocator, NullLocator
 
+from matched_charts import render_matched
+
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "launch" / "charts"; OUT.mkdir(parents=True, exist_ok=True)
 
@@ -85,24 +87,8 @@ mono_ticks(ax)
 fig.text(0.86, 0.80, "●  kept     ○  reverted", ha="right", fontsize=12, color=INK2)
 save(fig, "01_climb")
 
-# 2 — vs vLLM on the same GPU family (range = vLLM prose…counting; dot = midpoint)
-fig, ax = plt.subplots(figsize=(11, 6.4)); fig.subplots_adjust(left=0.3, right=0.95, top=0.74, bottom=0.2)
-title(fig, "Where we stand", "Single-user decode tokens/s, RTX PRO 6000")
-items = [("Ours, day 1", 6.1, 6.1, VIOLET), ("Ours, plain", 96, 96, BLUE),
-         ("Ours + DSpark", 102, 140, BLUE), ("vLLM + DSpark", 196, 407, BROWN)]
-for y, (lab, lo, hi, c) in enumerate(reversed(items)):
-    if hi > lo:
-        ax.plot([lo, hi], [y, y], color=c, lw=9, solid_capstyle="butt", zorder=2)
-    mid = (lo + hi) / 2
-    ax.scatter(mid, y, s=90, color=BG, edgecolors=c if hi > lo else c, linewidths=2.4, zorder=3)
-    if hi == lo:
-        ax.scatter(mid, y, s=90, color=c, zorder=4)
-    ax.text(hi + 8, y, f"{lo:g}" if hi == lo else f"{lo:g}–{hi:g}", va="center", fontfamily=MONO, fontsize=12, color=INK2)
-ax.set_yticks(range(len(items))); ax.set_yticklabels([i[0] for i in reversed(items)]); ax.set_xlim(0, 450); ax.set_ylim(-0.6, len(items) - 0.4)
-ax.set_xlabel("tokens / s  (bar = range across workloads)", labelpad=12)
-for t in ax.get_xticklabels(): t.set_fontfamily(MONO)
-note(fig, "vLLM: community run on a Workstation Edition card, different prompts. Not a same-machine test yet.")
-save(fig, "02_vs_vllm")
+# 2 and 7 — matched RTX comparisons
+render_matched()
 
 # 3 — speed vs hours of autoresearch (like cost curves)
 t0 = dt.datetime.strptime(gpu[0]["id"], "%Y%m%d-%H%M%S")

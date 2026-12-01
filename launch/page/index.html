@@ -26,6 +26,7 @@ section{display:grid;gap:12px;min-width:0}
 .legend{display:flex;flex-wrap:wrap;gap:8px 22px;color:var(--ink);font-size:14px}
 .legend i{display:inline-block;width:12px;height:12px;border-radius:50%;margin-right:8px;vertical-align:-1px}
 .chart{position:relative;min-width:0}
+.benchmark-image{display:block;width:100%;height:auto;border-radius:10px}
 .chart svg{width:100%;height:auto;display:block;overflow:visible}
 .note{color:var(--ink2);font-size:13.5px;max-width:70ch;margin:0}
 .tip{position:absolute;pointer-events:none;background:#141418;border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:12.5px;line-height:1.45;max-width:280px;box-shadow:0 6px 24px rgba(0,0,0,.5)}
@@ -68,10 +69,11 @@ footer{color:var(--muted);font-size:13px;border-top:1px solid var(--line);paddin
   </section>
 
   <section>
-    <h2>Where we stand against vLLM</h2>
-    <p class="sub">Single-user decode tokens/s. Bars span the range across workloads; dots mark the midpoint.</p>
-    <div class="chart" id="vs"></div>
-    <p class="note">vLLM figures come from the community recipe hyudryu/Inkling-2-Mini-2xRTXPro6000 (Workstation Edition, prose/coding/counting prompts, DSpark K=4), not a same-machine run. Ours: mean of 2 confirmation runs, 124.0 overall. On this exact card a C++/CUDA engine (ninfer, ~4-bit weights) reports 156 plain and 207 with DSpark.</p>
+    <h2>Matched RTX benchmarks</h2>
+    <p class="sub">Same RTX PRO 6000, Inkling 2 Mini checkpoint, and held-out batch-one prompts.</p>
+    <img class="benchmark-image" src="../charts/02_vs_vllm.svg" alt="Batch one: native 155.7 versus vLLM 261.4 tokens per second, with 851 versus 216 milliseconds to the first token at 4K.">
+    <img class="benchmark-image" src="../charts/07_cached_tool_turns.svg" alt="Three concurrent sessions at 64K: native 601 milliseconds versus vLLM 95 milliseconds to the first token at p95.">
+    <p class="note">For cached tool follow-ups, both engines passed all 21 steady retrieval checks at each context length. <a href="../rtx_matched_results.json">Timing samples and benchmark conditions</a></p>
   </section>
 
   <section>
@@ -132,20 +134,6 @@ RUNS.forEach((r,i)=>{const kept=r[0]!=="DISCARD";const g=el("g",{},s);
  const on=e=>{const k=scaleFor(host,s);tp.show(`<b>${r[1].toFixed(2)} tok/s</b> · ${kept?"kept":"discarded"}<br>${r[2]}`,x(i)*k,y(r[1])*k)};
  hit.addEventListener("pointerenter",on);hit.addEventListener("pointerleave",()=>tp.hide())});
 txt(s,x(15)-8,y(124.01)-18,"124.0",{fill:C.ours,"text-anchor":"end","font-size":15})})();
-
-// vs vLLM
-(function(){const host=document.getElementById("vs"),W=940,H=300,L=300,R=90,T=10,B=48,s=svg(host,W,H),tp=tip(host);
-const items=[["Our engine: start (plain PyTorch)",6.1,6.1,C.violet],["Our engine: best plain decode",95.98,95.98,C.ours],["Our engine + DSpark (latest)",102.1,139.8,C.ours],["vLLM + DSpark (community, patched)",196,407,C.vllm]];
-const x=v=>L+v*(W-L-R)/450,row=(H-T-B)/items.length;
-el("line",{x1:L,y1:T,x2:L,y2:H-B,stroke:C.ink},s);el("line",{x1:L,y1:H-B,x2:W-R,y2:H-B,stroke:C.ink},s);
-[0,100,200,300,400].forEach(v=>{el("line",{x1:x(v),x2:x(v),y1:H-B,y2:H-B+6,stroke:C.ink},s);txt(s,x(v),H-B+22,v,{"text-anchor":"middle"})});
-items.forEach((it,i)=>{const cy=T+row*(i+.5),g=el("g",{},s);
- txt(s,L-14,cy+4,it[0],{"text-anchor":"end","font-family":"Inter, system-ui","font-size":14});
- if(it[2]>it[1])el("line",{x1:x(it[1]),x2:x(it[2]),y1:cy,y2:cy,stroke:it[3],"stroke-width":10},g);
- el("circle",{cx:x((it[1]+it[2])/2),cy,r:7,fill:it[2]>it[1]?"#000":it[3],stroke:it[3],"stroke-width":2.5},g);
- txt(s,x(it[2])+12,cy+4,it[2]>it[1]?`${it[1]}–${it[2]}`:`${it[1]}`,{fill:C.ink2});
- const hit=el("rect",{x:x(it[1])-12,y:cy-16,width:Math.max(24,x(it[2])-x(it[1])+24),height:32,fill:"transparent"},g);
- hit.addEventListener("pointerenter",()=>{const k=scaleFor(host,s);tp.show(`<b>${it[2]>it[1]?it[1]+"–"+it[2]:it[1]} tok/s</b><br>${it[0]}`,x(it[2])*k,cy*k)});hit.addEventListener("pointerleave",()=>tp.hide())})})();
 
 // DSpark
 (function(){const host=document.getElementById("dspark"),W=940,H=380,L=60,R=70,T=14,B=50,s=svg(host,W,H),tp=tip(host);
