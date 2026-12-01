@@ -23,8 +23,8 @@ def _commit_histories(DESCRIPTORS, ACCEPTED, BLOCK: tl.constexpr):
 def _commit_rings(DESCRIPTORS, ACCEPTED, POSITION, ROWS: tl.constexpr,
                   WINDOW: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK: tl.constexpr):
     descriptor = DESCRIPTORS + 2 * tl.program_id(1)
-    source = tl.load(descriptor).to(tl.pointer_type(tl.float32))
-    target = tl.load(descriptor + 1).to(tl.pointer_type(tl.float32))
+    source = tl.load(descriptor).to(tl.pointer_type(tl.bfloat16))
+    target = tl.load(descriptor + 1).to(tl.pointer_type(tl.bfloat16))
     head = tl.program_id(2)
     row_lane = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     row = row_lane // HEAD_DIM

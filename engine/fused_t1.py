@@ -61,10 +61,10 @@ def _qkv(xq, xk, xv, w, k, v):
 
 
 def _attend(qc, rel_bias, K, V, gate, sinks, wo):
-    scores = (qc.float().view(HKV, H // HKV, HD) @ K.transpose(1, 2)) * HD ** -0.5
+    scores = (qc.float().view(HKV, H // HKV, HD) @ K.float().transpose(1, 2)) * HD ** -0.5
     scores = scores + rel_bias.view(HKV, H // HKV, -1)
     lse = scores.logsumexp(-1).view(1, H)
-    out = (scores.softmax(-1) @ V).view(1, H, HD)
+    out = (scores.softmax(-1) @ V.float()).view(1, H, HD)
     out = out * torch.sigmoid(gate.float().view(1, H, HD)) * torch.sigmoid(lse - sinks)[..., None]
     return _lin(out.to(BF).reshape(1, H * HD), wo, "wo")
 
@@ -77,8 +77,8 @@ def attn_local(xq, xk, xv, w, hk, hv, ha, K, V, slot, ldist, ladd):
     v = _conv(kv[1], hv, w["vT"])
     qc, rc, gate, sinks, k, v = _qkv(xq, xk, xv, w, k, v)
     rel = torch.einsum("thd,de->the", rc.float(), w["relp"])
-    K.index_copy_(1, slot, k.transpose(0, 1).float())
-    V.index_copy_(1, slot, v.transpose(0, 1).float())
+    K.index_copy_(1, slot, k.transpose(0, 1))
+    V.index_copy_(1, slot, v.transpose(0, 1))
     bias = rel[0][:, ldist] + ladd
     a = _attend(qc, bias, K, V, gate, sinks, w)
     return _conv(a, ha, w["aT"])
@@ -96,8 +96,8 @@ def attn_global(xq, xk, xv, w, hk, hv, ha, K, V, pos, gidx, gmul, gadd):
     qc = (qc.float() * tau[:, None, None]).to(BF)
     rc = (rc.float() * tau[:, None, None]).to(BF)
     rel = torch.einsum("thd,de->the", rc.float(), w["relp"])
-    K.index_copy_(1, pos, k.transpose(0, 1).float())
-    V.index_copy_(1, pos, v.transpose(0, 1).float())
+    K.index_copy_(1, pos, k.transpose(0, 1))
+    V.index_copy_(1, pos, v.transpose(0, 1))
     bias = rel[0][:, gidx] * gmul + gadd
     a = _attend(qc, bias, K[:, :B], V[:, :B], gate, sinks, w)
     return _conv(a, ha, w["aT"])

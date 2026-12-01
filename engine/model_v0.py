@@ -75,7 +75,8 @@ def l2_clip(x, thr, eps=1e-6):
 
 
 class InklingV0:
-    def __init__(self, path="/tmp/inkling/model-00001-of-00001.safetensors", device="cuda"):
+    def __init__(self, path="/tmp/inkling/model-00001-of-00001.safetensors", device="cuda", *,
+                 materialize_experts=True):
         self.dev = device
         f = open_checkpoint(path, device)
         g = lambda k: f.get_tensor("model.llm." + k)
@@ -109,17 +110,18 @@ class InklingV0:
                 for st in STREAMS:
                     for w in ("down", "gain", "forget"):
                         lw[f"ctl.{st}.{w}"] = g(p + f"controllers.{st}.{w}_weight")
-            e = p + "mlp.experts."
-            if i < 20:
-                ws = [dequant_nvfp4(f.get_tensor("model.llm." + e + n + "_weight"),
-                                    f.get_tensor("model.llm." + e + n + "_weight_scale"),
-                                    f.get_tensor("model.llm." + e + n + "_weight_amax"),
-                                    f.get_tensor("model.llm." + e + n + "_weight_outer_scale_denominator"))
-                      for n in ("w13", "w2")]
-            else:
-                ws = [dequant_mxfp8(f.get_tensor("model.llm." + e + n + "_weight"),
-                                    f.get_tensor("model.llm." + e + n + "_weight_scale")) for n in ("w13", "w2")]
-            lw["w13"], lw["w2"] = ws                                     # (128, 2304, 2304), (128, 2304, 1152) bf16
+            if materialize_experts:
+                e = p + "mlp.experts."
+                if i < 20:
+                    ws = [dequant_nvfp4(f.get_tensor("model.llm." + e + n + "_weight"),
+                                        f.get_tensor("model.llm." + e + n + "_weight_scale"),
+                                        f.get_tensor("model.llm." + e + n + "_weight_amax"),
+                                        f.get_tensor("model.llm." + e + n + "_weight_outer_scale_denominator"))
+                          for n in ("w13", "w2")]
+                else:
+                    ws = [dequant_mxfp8(f.get_tensor("model.llm." + e + n + "_weight"),
+                                        f.get_tensor("model.llm." + e + n + "_weight_scale")) for n in ("w13", "w2")]
+                lw["w13"], lw["w2"] = ws
             self.layers.append(lw)
         torch.cuda.synchronize()
 

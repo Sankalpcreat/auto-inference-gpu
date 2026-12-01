@@ -5,6 +5,7 @@ Context K/V per drafter layer is kept per position and appended as tokens are ac
 draft(anchor, p, K) drafts K tokens for positions p+1..p+K given context positions 0..p-1.
 """
 import json
+from copy import copy
 import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file
@@ -15,7 +16,8 @@ NH, NKV, HD, HID = 24, 8, 128, 2304
 
 
 class DSpark:
-    def __init__(self, m, path="/tmp/inkling/mtp.safetensors", cfg="/tmp/inkling/config.json"):
+    def __init__(self, m, path="/tmp/inkling/mtp.safetensors", cfg="/tmp/inkling/config.json", *,
+                 grouped_kv=False, compact_features=False):
         mc = json.load(open(cfg)).get("mtp_config") or {}
         self.eps = mc.get("rms_norm_eps", 1e-6)
         self.local = set(mc.get("local_layer_ids", [0, 2]))
@@ -50,6 +52,8 @@ class DSpark:
         self.alpha = torch.softmax(g("fuse_weight").float(), -1)
         self.mask_embed = g("mask_embed")
         self.m = m
+        self.grouped_kv = grouped_kv
+        self.compact_features = compact_features
         lm = m.unembed
         self.fold_w = torch.empty(lm.shape[0], R, dtype=torch.bfloat16, device="cuda")
         self.fold_b = torch.empty(lm.shape[0], dtype=torch.bfloat16, device="cuda")
@@ -60,11 +64,25 @@ class DSpark:
         self.inv_freq = theta ** (-torch.arange(0, HD, 2, device="cuda").float() / HD)
         self.reset(4096)
 
-    def reset(self, cap):
-        self.n = 0
-        self.K = [torch.zeros(cap, NKV, HD, dtype=torch.bfloat16, device="cuda") for _ in self.L]
-        self.V = [torch.zeros(cap, NKV, HD, dtype=torch.bfloat16, device="cuda") for _ in self.L]
-        self.feat = torch.zeros(cap, 4, HID, dtype=torch.bfloat16, device="cuda")
+    def fork_session(self, model):
+        drafter = copy(self)
+        drafter.m = model
+        drafter.K, drafter.V, drafter.feat, drafter.n = [], [], None, 0
+        return drafter
+
+    def reset(self, cap, *, preserve=0):
+        keys = [torch.zeros(cap, NKV, HD, dtype=torch.bfloat16, device="cuda") for _ in self.L]
+        values = [torch.zeros_like(key) for key in keys]
+        features = torch.zeros(1 if self.compact_features else cap, 4, HID, dtype=torch.bfloat16, device="cuda")
+        if preserve:
+            for current, previous in zip([*keys, *values], [*self.K, *self.V]):
+                current[:preserve].copy_(previous[:preserve])
+            if self.compact_features:
+                features.copy_(self.feat)
+            else:
+                features[:preserve].copy_(self.feat[:preserve])
+        self.K, self.V, self.feat = keys, values, features
+        self.n = preserve
 
     def rope(self, x, pos):
         f = pos.float()[:, None] * self.inv_freq[None]
@@ -83,7 +101,10 @@ class DSpark:
         """feat (T, 4, HID) for positions n..n+T-1."""
         T, n = feat.shape[0], self.n
         pos = torch.arange(n, n + T, device="cuda")
-        self.feat[n:n + T] = feat
+        if self.compact_features:
+            self.feat.copy_(feat[-1:])
+        else:
+            self.feat[n:n + T] = feat
         for i, lw in enumerate(self.L):
             k, v = (self.mix(feat, i, lw["dfl"]) @ lw["kvc"].T).split(NKV * HD, -1)
             self.K[i][n:n + T] = self.rope(self.nrm(k.reshape(T, NKV, HD), lw["knc"]), pos)
@@ -118,7 +139,8 @@ class DSpark:
         res = (res.float() + x.float()).bfloat16()
         hs = self.nrm(res, self.norm_w)[1:1 + K]                      # mask rows 1..K
         base = hs @ m.unembed.T
-        f_rnn = self.mix(self.feat[p - 1:p], -1, self.mh_dfl)
+        feature = self.feat if self.compact_features else self.feat[p - 1:p]
+        f_rnn = self.mix(feature, -1, self.mh_dfl)
         R = self.R
         ctx = self.rnn_b + torch.cat([hs, f_rnn.expand_as(hs)], -1).float() @ self.rnn_w[:, 2 * R:].T
         state = torch.zeros(1, R, dtype=torch.bfloat16, device="cuda")
@@ -135,11 +157,16 @@ class DSpark:
 
     # ---------------- graph-safe variants (device positions, static shapes) ----------------
     @torch.inference_mode()
-    def append_g(self, feat, p):
+    def append_g(self, feat, p, accepted):
         """feat (T, 4, HID) for positions p..p+T-1 (p (1,) device). Rows past the accepted ones are rewritten later."""
         T = feat.shape[0]
         pos = p + torch.arange(T, device="cuda")
-        self.feat.index_copy_(0, pos, feat)
+        if self.compact_features:
+            # The next draft reads only the feature immediately before its
+            # anchor. Rows from rejected drafts are never consulted.
+            self.feat.copy_(feat.index_select(0, (accepted - 1).view(1)))
+        else:
+            self.feat.index_copy_(0, pos, feat)
         for i, lw in enumerate(self.L):
             k, v = (self.mix(feat, i, lw["dfl"]) @ lw["kvc"].T).split(NKV * HD, -1)
             self.K[i].index_copy_(0, pos, self.rope(self.nrm(k.reshape(T, NKV, HD), lw["knc"]), pos))
@@ -155,7 +182,13 @@ class DSpark:
         kpos = torch.arange(B, device="cuda")
         ninf, zero = torch.full((), float("-inf"), device="cuda"), torch.zeros((), device="cuda")
         add_g = torch.cat([torch.where(kpos < p, zero, ninf), torch.zeros(BS, device="cuda")])
-        add_l = torch.cat([torch.where((kpos < p) & (kpos >= p - self.sw), zero, ninf), torch.zeros(BS, device="cuda")])
+        if self.grouped_kv:
+            local_pos = p - self.sw + torch.arange(self.sw, device="cuda")
+            local_indices = local_pos.clamp_min(0)
+            local_valid = local_pos >= 0
+        else:
+            local_valid = (kpos < p) & (kpos >= p - self.sw)
+        add_l = torch.cat([torch.where(local_valid, zero, ninf), torch.zeros(BS, device="cuda")])
         e0 = (rms(m.embed.index_select(0, anchor).float()) * m.embed_norm.float()).bfloat16()
         x = torch.cat([e0, self.mask_embed[None].expand(BS - 1, -1)])
         res = x
@@ -167,11 +200,25 @@ class DSpark:
             q, k, v = (x @ lw["qkv"].T).split([NH * HD, NKV * HD, NKV * HD], -1)
             q = self.rope(self.nrm(q.reshape(BS, NH, HD), lw["qn"]), pos)
             k = self.rope(self.nrm(k.reshape(BS, NKV, HD), lw["kn"]), pos)
-            Kc = torch.cat([self.K[i][:B], k]).float().repeat_interleave(NH // NKV, 1)
-            Vc = torch.cat([self.V[i][:B], v.reshape(BS, NKV, HD)]).float().repeat_interleave(NH // NKV, 1)
-            sc = torch.einsum("qhd,khd->hqk", q.float(), Kc) * HD ** -0.5
-            sc = sc + (add_l if i in self.local else add_g)
-            o = torch.einsum("hqk,khd->qhd", sc.softmax(-1), Vc).bfloat16().reshape(BS, NH * HD)
+            mask = add_l if i in self.local else add_g
+            if self.grouped_kv and i in self.local:
+                keys = self.K[i].index_select(0, local_indices)
+                values = self.V[i].index_select(0, local_indices)
+            else:
+                keys, values = self.K[i][:B], self.V[i][:B]
+            Kc = torch.cat([keys, k]).float()
+            Vc = torch.cat([values, v.reshape(BS, NKV, HD)]).float()
+            if self.grouped_kv:
+                q_grouped = q.reshape(BS, NKV, NH // NKV, HD).permute(1, 2, 0, 3).reshape(NKV, -1, HD).float()
+                sc = (q_grouped @ Kc.permute(1, 2, 0)) * HD ** -0.5 + mask
+                o = sc.softmax(-1) @ Vc.permute(1, 0, 2)
+                o = o.reshape(NKV, NH // NKV, BS, HD).permute(2, 0, 1, 3)
+            else:
+                Kc = Kc.repeat_interleave(NH // NKV, 1)
+                Vc = Vc.repeat_interleave(NH // NKV, 1)
+                sc = torch.einsum("qhd,khd->hqk", q.float(), Kc) * HD ** -0.5 + mask
+                o = torch.einsum("hqk,khd->qhd", sc.softmax(-1), Vc)
+            o = o.bfloat16().reshape(BS, NH * HD)
             res = (res.float() + (o @ lw["o"].T).float()).bfloat16()
             x = self.nrm(res, lw["post"])
             gt, up = (x @ lw["gu"].T).float().chunk(2, -1)
@@ -179,7 +226,8 @@ class DSpark:
         res = (res.float() + x.float()).bfloat16()
         hs = self.nrm(res, self.norm_w)[1:1 + K].contiguous()
         base = fp8_rows(hs, *m.unembed8)
-        f_rnn = self.mix(self.feat.index_select(0, p - 1), -1, self.mh_dfl)
+        feature = self.feat if self.compact_features else self.feat.index_select(0, p - 1)
+        f_rnn = self.mix(feature, -1, self.mh_dfl)
         R = self.R
         ctx = self.rnn_b + torch.cat([hs, f_rnn.expand_as(hs)], -1).float() @ self.rnn_w[:, 2 * R:].T
         state = torch.zeros(1, R, dtype=torch.bfloat16, device="cuda")

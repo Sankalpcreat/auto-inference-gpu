@@ -9,11 +9,13 @@ Kernels mirror the T=1 decode: FP8 weight-only GEMV (M-row variant, weights read
 per (row, expert) in one launch, same attention math per row.
 """
 import functools
+from collections import OrderedDict
 import torch
 import torch.nn.functional as F
 
 from . import model_v1 as M1
 from . import fused_t1 as FT
+from .decode_attn import global_attention
 from .kv_dense import kv_dense
 from .fp8_dense import fp8_rows
 from .moe_packed import packed_gemv
@@ -23,7 +25,8 @@ from .model_v0 import (ALPHA, BLOCK, CORE, EXT, GLOBAL, H, HD, HKV, DREL, LOGIT_
 
 BF = torch.bfloat16
 G = H // HKV
-FEAT_VISITS = (5, 23, 41)
+FEAT_VISITS = M1.FEATURE_VISITS
+PREFILL_CHUNK = 1024
 compile_ = functools.partial(torch.compile, fullgraph=True, dynamic=False)
 
 
@@ -60,10 +63,14 @@ def _attend(qc, rel, idx, mul, add, K, V, gate, sinks, w, T):
     S = idx.shape[1]
     bias = rel.gather(2, idx[:, None, :].expand(T, H, S)) * mul[:, None] + add[:, None]       # (T, H, S)
     q = qc.float().view(T, HKV, G, HD).permute(1, 2, 0, 3).reshape(HKV, G * T, HD)
-    sc = (q @ K.transpose(1, 2)) * HD ** -0.5
+    sc = (q @ K.float().transpose(1, 2)) * HD ** -0.5
     sc = sc + bias.view(T, HKV, G, S).permute(1, 2, 0, 3).reshape(HKV, G * T, S)
     lse = sc.logsumexp(-1).view(HKV, G, T).permute(2, 0, 1).reshape(T, H)
-    out = (sc.softmax(-1) @ V).view(HKV, G, T, HD).permute(2, 0, 1, 3).reshape(T, H, HD)
+    out = (sc.softmax(-1) @ V.float()).view(HKV, G, T, HD).permute(2, 0, 1, 3).reshape(T, H, HD)
+    return _gated_output(out, lse, gate, sinks, w, T)
+
+
+def _gated_output(out, lse, gate, sinks, w, T):
     out = out * torch.sigmoid(gate.float().view(T, H, HD)) * torch.sigmoid(lse - sinks)[..., None]
     return fp8_rows(out.to(BF).reshape(T, H * HD), w["wo8"], w["wos"])
 
@@ -76,17 +83,16 @@ def attn_local(xq, xk, xv, w, hk, hv, ha, fk, fv, fa, K, V, kb, vb, idx, mul, ad
     full = torch.cat([hv, kv[1]]); fv.copy_(full); v = _conv(full, w["vT"])
     qc, rc, gate, sinks, k, v = _qkv(xq, w, k, v, T)
     rel = torch.einsum("thd,de->the", rc.float(), w["relp"])
-    kt, vt = k.transpose(0, 1).float(), v.transpose(0, 1).float()
+    kt, vt = k.transpose(0, 1), v.transpose(0, 1)
     kb.copy_(kt); vb.copy_(vt)
     a = _attend(qc, rel, idx, mul, add, torch.cat([K, kt], 1), torch.cat([V, vt], 1), gate, sinks, w, T)
     full = torch.cat([ha, a]); fa.copy_(full)
     return _conv(full, w["aT"])
 
 
-@compile_
-def attn_global(xq, xk, xv, w, hk, hv, ha, fk, fv, fa, K, V, qp, idx, mul, add):
+def _global_projections(xq, xk, xv, w, hk, hv, fk, fv, qp):
     kv = kv_dense(xk, xv, w["wk8"], w["wv8"], w["wks"], w["wvs"])
-    T, B = xq.shape[0], idx.shape[1]
+    T = xq.shape[0]
     full = torch.cat([hk, kv[0]]); fk.copy_(full)
     k = _dyn_conv(full, w["k_static"], (xk @ w["k_proj"].T).view(T, HKV, 4))
     full = torch.cat([hv, kv[1]]); fv.copy_(full)
@@ -96,8 +102,25 @@ def attn_global(xq, xk, xv, w, hk, hv, ha, fk, fv, fa, K, V, qp, idx, mul, add):
     qc = (qc.float() * tau[:, None, None]).to(BF)
     rc = (rc.float() * tau[:, None, None]).to(BF)
     rel = torch.einsum("thd,de->the", rc.float(), w["relp"])
-    K.index_copy_(1, qp, k.transpose(0, 1).float())
-    V.index_copy_(1, qp, v.transpose(0, 1).float())
+    return qc, rel, gate, sinks, k.transpose(0, 1), v.transpose(0, 1)
+
+
+prepare_global = compile_(_global_projections)
+
+
+@compile_
+def finish_global(out, lse, gate, sinks, w, ha, fa):
+    a = _gated_output(out, lse, gate, sinks, w, out.shape[0])
+    full = torch.cat([ha, a]); fa.copy_(full)
+    return _conv(full, w["aT"])
+
+
+@compile_
+def attn_global(xq, xk, xv, w, hk, hv, ha, fk, fv, fa, K, V, qp, idx, mul, add):
+    T, B = xq.shape[0], idx.shape[1]
+    qc, rel, gate, sinks, kt, vt = _global_projections(xq, xk, xv, w, hk, hv, fk, fv, qp)
+    K.index_copy_(1, qp, kt)
+    V.index_copy_(1, qp, vt)
     a = _attend(qc, rel, idx, mul, add, K[:, :B], V[:, :B], gate, sinks, w, T)
     full = torch.cat([ha, a]); fa.copy_(full)
     return _conv(full, w["aT"])
@@ -137,18 +160,36 @@ def logits_argmax(h, q, s):
     return (LOGIT_CAP * torch.tanh(lg / LOGIT_CAP)).argmax(-1)
 
 
+def drain_turn(steps, on_tokens=None):
+    try:
+        while True:
+            try:
+                emitted = next(steps)
+            except StopIteration as done:
+                return done.value
+            if emitted and on_tokens is not None:
+                on_tokens(emitted)
+    finally:
+        steps.close()
+
+
 class Spec:
-    def __init__(self, m, d):
+    def __init__(self, m, d, *, max_graphs=None):
         self.m, self.d = m, d
-        self.graphs, self.bufs = {}, {}
+        self.graphs, self.bufs = OrderedDict(), {}
+        self.max_graphs = max_graphs
         self.commit_buffers = {}
         self.cap = 0
+        self.commit_limit = torch.empty((), dtype=torch.long, device=m.dev)
+        self.stop_token = torch.empty((), dtype=torch.long, device=m.dev)
+        self.cached_prefix = ()
 
-    def _sync_cap(self):
-        if self.m.cache["cap"] != self.cap:
-            self.cap = self.m.cache["cap"]
-            self.d.reset(self.cap + 64)
-            self.graphs = {}
+    def _sync_cap(self, preserve=0):
+        cap = self.m.cache["cap"]
+        if cap != self.cap:
+            self.graphs.clear()
+            self.d.reset(cap + 64, preserve=preserve)
+            self.cap = cap
 
     def _buffers(self, T):
         if T in self.bufs:
@@ -159,8 +200,8 @@ class Spec:
             b = {s: torch.empty(T + 3, c[s].shape[1], dtype=c[s].dtype, device=m.dev) for s in STREAMS}
             histories.extend((b[s], c[s]) for s in STREAMS)
             if i not in GLOBAL:
-                b["kb"] = torch.empty(HKV, T, HD, device=m.dev)
-                b["vb"] = torch.empty(HKV, T, HD, device=m.dev)
+                b["kb"] = c["K"].new_empty(HKV, T, HD)
+                b["vb"] = c["V"].new_empty(HKV, T, HD)
                 rings.extend(((b["kb"], c["K"]), (b["vb"], c["V"])))
             out.append(b)
         self.commit_buffers[T] = CommitBuffers(histories, rings)
@@ -181,8 +222,10 @@ class Spec:
         valid = torch.cat([vr, dn >= 0], 1)
         ninf, zero = torch.full((), float("-inf"), device=dev), torch.zeros((), device=dev)
         loc = (dist.clamp(0, EXT - 1), (dist < EXT).float(), torch.where(valid, zero, ninf))
-        gd = qp[:, None] - m.ar[:B][None]
-        glo = (gd.clamp(0, EXT - 1), (gd < EXT).float(), torch.where(gd >= 0, zero, ninf))
+        glo = None
+        if not m.tiled_decode:
+            gd = qp[:, None] - m.ar[:B][None]
+            glo = (gd.clamp(0, EXT - 1), (gd < EXT).float(), torch.where(gd >= 0, zero, ninf))
         return qp, loc, glo
 
     def verify(self, toks, T, B):
@@ -217,7 +260,14 @@ class Spec:
             xq = xin[0].contiguous()
             xk = xin[1].contiguous() if xin.shape[0] == 3 else xq
             xv = xin[2].contiguous() if xin.shape[0] == 3 else xq
-            if i in GLOBAL:
+            if i in GLOBAL and m.tiled_decode:
+                w = t["attn"]
+                qc, rel, gate, sinks, kt, vt = prepare_global(xq, xk, xv, w, c["k"], c["v"], b["k"], b["v"], qp)
+                c["K"].index_copy_(1, qp, kt)
+                c["V"].index_copy_(1, qp, vt)
+                out, lse = global_attention(qc, c["K"], c["V"], rel, m.pos, B)
+                attn_out = finish_global(out, lse, gate, sinks, w, c["attn"], b["attn"])
+            elif i in GLOBAL:
                 attn_out = attn_global(xq, xk, xv, t["attn"], c["k"], c["v"], c["attn"], b["k"], b["v"], b["attn"],
                                        c["K"], c["V"], qp, *glo)
             else:
@@ -246,90 +296,118 @@ class Spec:
         feats.append(h)
         return logits_argmax(h, *m.unembed8), torch.stack(feats, 1)
 
-    def _step(self, K, B):
+    def _step(self, K, B, stops=False):
         m, d = self.m, self.d
         T = K + 1
         dr = d.draft_g(m.tok, m.pos, K, B)                           # (K,)
         targ, feats = self.verify(torch.cat([m.tok, dr]), T, B)
         a = torch.cumprod((dr == targ[:K]).long(), 0).sum()
-        n = a + 1
-        d.append_g(feats, m.pos)
+        n = torch.minimum(a + 1, (self.commit_limit - m.pos).squeeze(0))
+        if stops:
+            indexes = torch.arange(T, device=m.dev)
+            stop_at = torch.where(targ == self.stop_token, indexes, T).min()
+            n = torch.minimum(n, stop_at + 1)
+        d.append_g(feats, m.pos, n)
         self.commit_buffers[T].commit(n, m.pos)
         self.out[K][:T].copy_(targ)
         self.out[K][T] = n
-        m.tok.copy_(targ.index_select(0, a.view(1)))
+        m.tok.copy_(targ.index_select(0, (n - 1).view(1)))
         m.pos.add_(n)
 
     @torch.inference_mode()
     def generate(self, ids, n_out, K):
+        self.cached_prefix = ()
+        return drain_turn(self._generation_steps(ids, n_out, K, prefix_len=0, session=False))
+
+    def generate_turn(self, prompt_ids, n_out, K, on_tokens=None, *, stop_token_id=None):
+        """Advance an append-only conversation and report how many prompt tokens were reused."""
+        return drain_turn(self.turn_steps(prompt_ids, n_out, K, stop_token_id=stop_token_id), on_tokens)
+
+    @torch.inference_mode()
+    def turn_steps(self, prompt_ids, n_out, K, *, stop_token_id=None):
+        """Yield after each prefill chunk or accepted decode group."""
+        if not prompt_ids or n_out < 1:
+            raise ValueError("A turn requires at least one prompt token and one output token")
+        prompt = tuple(prompt_ids)
+        prefix = self.cached_prefix
+        # At least one unprocessed token is needed to compute the next logits.
+        reused = len(prefix) if len(prompt) > len(prefix) and prompt[:len(prefix)] == prefix else 0
+        self.cached_prefix = ()
+        suffix = torch.tensor(prompt[reused:], dtype=torch.long, device=self.m.dev)
+        output = yield from self._generation_steps(suffix, n_out, K, prefix_len=reused, session=True,
+                                                   stop_token_id=stop_token_id)
+        # The final emitted token is the decode anchor. Its state is committed
+        # when it is consumed, either during the next step or the next turn.
+        self.cached_prefix = prompt + tuple(output[:-1])
+        return output, reused
+
+    def _generation_steps(self, ids, n_out, K, *, prefix_len, session, stop_token_id=None):
         m, d = self.m, self.d
-        P = ids.shape[0]
-        m.ensure_cap(P + n_out + K + 2)
-        self._sync_cap()
-        logits, feats = prefill_feats(m, ids)
-        d.n = 0
-        d.append(feats)
+        P = prefix_len + ids.shape[0]
+        needed = P + n_out + K + 2
+        if needed > m.cache["cap"]:
+            self.graphs.clear()
+        m.ensure_cap(needed, preserve=prefix_len)
+        self._sync_cap(prefix_len)
+        d.n = prefix_len
+        chunk = PREFILL_CHUNK if session else ids.shape[0]
+        for start in range(0, ids.shape[0], chunk):
+            logits, feats = prefill_feats(m, ids[start:start + chunk], prefix_len + start,
+                                          last_logits=session or m.tiled_prefill)
+            d.append(feats)
+            if start + chunk < ids.shape[0]:
+                yield None
         first = int(logits[-1].argmax())
         res = [first]
-        if n_out == 1:
+        yield (first,)
+        if n_out == 1 or first == stop_token_id:
             return res
         if not hasattr(self, "out"):
             self.out = {}
         self.out.setdefault(K, torch.zeros(K + 2, dtype=torch.long, device=m.dev))
         m.tok.fill_(first)
         m.pos.fill_(P)
+        self.commit_limit.fill_(P + n_out - 1 if session else self.cap)
+        stops = stop_token_id is not None
+        if stops:
+            self.stop_token.fill_(stop_token_id)
         pos = P
         while len(res) < n_out:
             B = min(self.cap, -(-(pos + K + 1) // M1.BUCKET) * M1.BUCKET)
-            g = self.graphs.get((K, B))
+            key = (K, B, stops)
+            g = self.graphs.get(key)
             if g is None:
                 side = torch.cuda.Stream()
                 side.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(side):
                     self._buffers(K + 1)
-                    self._step(K, B)
+                    self._step(K, B, stops)
                 torch.cuda.current_stream().wait_stream(side)
                 o = self.out[K].tolist()
                 snap = (m.tok.clone(), m.pos.clone())
                 g = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g):
-                    self._step(K, B)
+                    self._step(K, B, stops)
                 m.tok.copy_(snap[0]); m.pos.copy_(snap[1])
-                self.graphs[(K, B)] = g
+                self.graphs[key] = g
+                if self.max_graphs is not None and len(self.graphs) > self.max_graphs:
+                    self.graphs.popitem(last=False)
             else:
+                self.graphs.move_to_end(key)
                 g.replay()
                 o = self.out[K].tolist()
             nacc = o[K + 1]
-            res += o[:nacc]
+            emitted = o[:nacc]
+            res += emitted
             pos += nacc
+            yield tuple(emitted)
+            if stops and res[-1] == stop_token_id:
+                break
         return res[:n_out]
 
 
-_REC = {}
-
-
-def prefill_feats(m, ids):
-    """Prefill (m.forward) + DSpark features: partial block entering visits 5/23/41 and the final normed h."""
-    orig_ar, orig_attn = M1.attn_res, M1.InklingV1.attention_c
-    attn_q_ids = {id(q) for q in m.attn_q if q is not None}
-    rec = {"b": []}
-
-    def hook_ar(sources, queries, norm_w=None, norm_eps=1e-6):
-        out = orig_ar(sources, queries, norm_w, norm_eps)
-        if id(queries) in attn_q_ids:
-            rec["pend"] = sources[-1].to(BF)
-        elif queries is m.out_q:
-            rec["final"] = out[0].to(BF)
-        return out
-
-    def hook_attn(self, i, c, xq, xk, xv, pos, dctx):
-        rec["b"].append(rec.pop("pend", None))
-        return orig_attn(self, i, c, xq, xk, xv, pos, dctx)
-
-    M1.attn_res, M1.InklingV1.attention_c = hook_ar, hook_attn
-    try:
-        logits, _ = m.forward(ids)
-    finally:
-        M1.attn_res, M1.InklingV1.attention_c = orig_ar, orig_attn
-    assert len(rec["b"]) == len(M1.VISITS)
-    return logits, torch.stack([rec["b"][v] for v in FEAT_VISITS] + [rec["final"]], 1)
+def prefill_feats(m, ids, prefix_len=0, *, last_logits=False):
+    """Collect DSpark's target-layer features during prefill."""
+    features = []
+    logits, _ = m.forward(ids, prefix_len=prefix_len, last_logits=last_logits, features=features)
+    return logits, torch.stack(features, 1)
