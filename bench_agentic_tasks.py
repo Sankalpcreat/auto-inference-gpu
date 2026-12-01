@@ -14,7 +14,7 @@ from tokenizers import Tokenizer
 
 from agentic_tasks import TASKS, Workspace
 from bench_agentic import summarize
-from bench_agentic_compare import Native, VLLM
+from bench_agentic_compare import make_backend
 
 STOP = "<|content_model_end_sampling|>"
 TOOL_RESULT = "<|message_tool|>{name}<|content_text|>{result}<|end_message|>"
@@ -101,6 +101,7 @@ async def solve(backend, prompt, task, context, repeat, args):
                 )
                 text = prompt.tokenizer.decode(ids, skip_special_tokens=False)
                 record = {"input_tokens": len(conversation), "cached_tokens": cached,
+                          "wire_input_tokens": getattr(handle, "sent_tokens", None),
                           "generated_tokens": len(ids),
                           "first_token_ms": first * 1000, "turn_ms": elapsed * 1000,
                           "output": text, "tool_results": []}
@@ -132,7 +133,7 @@ async def solve(backend, prompt, task, context, repeat, args):
 
 async def run(args):
     prompt = Prompt()
-    backend = (Native if args.backend == "native" else VLLM)(args, max(args.contexts) + 4096)
+    backend = make_backend(args, max(args.contexts) + 4096)
     records = []
     try:
         for context in args.contexts:
@@ -157,12 +158,13 @@ async def run(args):
                         "records": records,
                     }, indent=2) + "\n")
     finally:
-        backend.shutdown()
+        await backend.shutdown()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=("native", "vllm"), required=True)
+    parser.add_argument("--backend", choices=("native", "native-http", "vllm"), required=True)
+    parser.add_argument("--service-url", default="http://127.0.0.1:8000")
     parser.add_argument("--contexts", nargs="+", type=int, default=[8000])
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=1)

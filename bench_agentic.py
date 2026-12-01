@@ -7,14 +7,15 @@ import statistics
 import time
 from pathlib import Path
 
-import torch
 from tokenizers import Tokenizer
 
 from bench_rtx import chat_envelope
-from engine import infer
 
 
 def measure(state, prompt, output_tokens):
+    import torch
+    from engine import infer
+
     first = None
 
     def on_tokens(tokens):
@@ -42,6 +43,8 @@ def summarize(rows):
 
 
 def main():
+    from engine import infer
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--contexts", nargs="+", type=int, default=[8000, 32000, 64000])
     parser.add_argument("--pairs", type=int, default=3)

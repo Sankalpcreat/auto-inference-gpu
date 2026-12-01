@@ -42,7 +42,7 @@ class Native:
     def close(self, handle):
         self.pool.close_session(handle)
 
-    def shutdown(self):
+    async def shutdown(self):
         pass
 
 
@@ -92,8 +92,15 @@ class VLLM:
     def close(self, handle):
         pass
 
-    def shutdown(self):
+    async def shutdown(self):
         self.engine.shutdown()
+
+
+def make_backend(args, max_context):
+    if args.backend == "native-http":
+        from engine.agentic_http import NativeHTTP
+        return NativeHTTP(args, max_context)
+    return (Native if args.backend == "native" else VLLM)(args, max_context)
 
 
 async def run(args):
@@ -106,7 +113,7 @@ async def run(args):
 
     article = encode(Path("data/article.txt").read_text())
     max_context = max(args.contexts) + 128 + args.output_tokens
-    backend = (Native if args.backend == "native" else VLLM)(args, max_context)
+    backend = make_backend(args, max_context)
     samples = []
     result = {"backend": args.backend, "concurrency": args.concurrency, "rows": samples}
 
@@ -127,7 +134,8 @@ async def run(args):
         ids, cached, first, elapsed = await backend.turn(handle, prefix + next_turn, args.output_tokens)
         if len(ids) != args.output_tokens:
             raise ValueError(f"{args.backend} returned {len(ids)} tokens, expected {args.output_tokens}")
-        return {"lane": lane, "cached_tokens": cached, "first_token_ms": first * 1000,
+        return {"lane": lane, "cached_tokens": cached, "wire_input_tokens": getattr(handle, "sent_tokens", None),
+                "first_token_ms": first * 1000,
                 "turn_ms": elapsed * 1000, "retrieval_ok": identifier in tokenizer.decode(ids)}
 
     handles = []
@@ -159,12 +167,13 @@ async def run(args):
     finally:
         for handle in handles:
             backend.close(handle)
-        backend.shutdown()
+        await backend.shutdown()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=("native", "vllm"), required=True)
+    parser.add_argument("--backend", choices=("native", "native-http", "vllm"), required=True)
+    parser.add_argument("--service-url", default="http://127.0.0.1:8000")
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--contexts", nargs="+", type=int, default=[8000])
     parser.add_argument("--waves", type=int, default=5)

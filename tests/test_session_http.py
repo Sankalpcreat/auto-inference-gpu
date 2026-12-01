@@ -2,12 +2,17 @@
 
 import asyncio
 import json
+import socket
 import time
 from concurrent.futures import CancelledError, ThreadPoolExecutor
-from threading import Event
+from threading import Event, Thread
+from types import SimpleNamespace
 
+import httpx
+import uvicorn
 from fastapi.testclient import TestClient
 
+from engine.agentic_http import NativeHTTP
 from engine.session_errors import SessionLimitError
 from serve_agentic import TurnStream, make_app
 
@@ -85,6 +90,56 @@ async def check_idle_disconnect():
     assert disconnected.is_set() and cleaned_up.is_set()
 
 
+def check_loopback():
+    pool = FakePool()
+    server = uvicorn.Server(uvicorn.Config(make_app(pool), log_level="error"))
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        address = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 5
+            while not server.started:
+                assert thread.is_alive() and time.monotonic() < deadline
+                time.sleep(0.01)
+
+            async def check_client():
+                adapter = NativeHTTP(SimpleNamespace(service_url=address), 64)
+                handle = adapter.open()
+                try:
+                    ids, _, first, elapsed = await adapter.turn(handle, [1, 2, 3], 4, stop_token_id=99)
+                    assert ids == [57, 58, 99] and 0 < first <= elapsed
+                    assert handle.revision == 1 and handle.sent_tokens == 3
+                    prompt = [1, 2, 3] + ids + [201, 202]
+                    await adapter.turn(handle, prompt, 4, stop_token_id=99)
+                    assert handle.revision == 2 and handle.sent_tokens == 2
+                    assert pool.prompts[-1] == tuple(prompt)
+                finally:
+                    adapter.close(handle)
+                    await adapter.shutdown()
+
+            asyncio.run(check_client())
+
+            with httpx.Client(base_url=address, timeout=5) as client:
+                url = "/v1/sessions/" + client.post("/v1/sessions").json()["id"]
+                initial = {"prompt_token_ids": [1, 2, 3], "max_tokens": 4, "stop_token_id": 99}
+                pool.pause = True
+                with client.stream("POST", url + "/turns", json=initial) as response:
+                    assert next(response.iter_lines()) == "event: tokens"
+                deadline = time.monotonic() + 5
+                state = client.get(url).json()
+                while state["busy"] and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                    state = client.get(url).json()
+                assert state == {"revision": 0, "tokens": 0, "busy": False}
+                assert client.delete(url).status_code == 204
+        finally:
+            server.should_exit = True
+            thread.join(timeout=6)
+            assert not thread.is_alive()
+
+
 def main():
     pool = FakePool()
     with TestClient(make_app(pool)) as client:
@@ -125,6 +180,7 @@ def main():
         assert client.delete(url).status_code == 404
         assert client.post(url + "/turns", json=request).status_code == 404
     asyncio.run(check_idle_disconnect())
+    check_loopback()
     print("Session HTTP protocol checks passed")
 
 

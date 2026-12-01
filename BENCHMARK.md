@@ -75,7 +75,7 @@ python bench_agentic_tasks.py --backend vllm \
 
 ```bash
 INKLING_TILED_PREFILL=1 INKLING_TILED_DECODE=1 python serve_agentic.py \
-  --max-sessions 3 --max-context-tokens 65536 --port 8000
+  --max-sessions 3 --max-context-tokens 68100 --port 8000
 ```
 
 The service binds to loopback. Create a handle with `POST /v1/sessions` and submit the first conversation using `prompt_token_ids`, `max_tokens`, and an optional `stop_token_id` to `POST /v1/sessions/{id}/turns`.
@@ -83,6 +83,15 @@ The service binds to loopback. Create a handle with `POST /v1/sessions` and subm
 The response streams `tokens` events followed by `done` with the committed revision, cache hit count, and finish reason. The committed conversation includes the generated token IDs. For the next tool result, pass only the new `append_token_ids`, the `expected_revision` from the previous turn, and `max_tokens`. A stale retry or a second in-flight turn receives HTTP 409. Use `GET /v1/sessions/{id}` to check the revision, committed token count, and busy status after a transport interruption.
 
 Closing the connection or sending `POST /v1/sessions/{id}/cancel` signals cancellation at the next scheduling boundary. A cancelled turn preserves the last committed revision. Release the cache with `DELETE /v1/sessions/{id}` once the turn has unwound.
+
+Run the workspace benchmark over HTTP in a second terminal. Its report includes `wire_input_tokens` so you can confirm which tool follow-ups sent only a delta, and it times first token and completion over the connection.
+
+```bash
+python bench_agentic_tasks.py --backend native-http --service-url http://127.0.0.1:8000 \
+  --contexts 8000 32000 64000 --concurrency 3 --repeats 3 --output /tmp/native-http-tasks.json
+```
+
+Use `PYTHONPATH=. python tests/test_session_http.py` to check the HTTP protocol and actual loopback disconnect handling with a deterministic engine double. Use `PYTHONPATH=. python tests/test_session_gpu_http.py --output /tmp/gpu-http.json` against the running server to check GPU-backed retrieval and cancellation.
 
 ## What the report measures
 
