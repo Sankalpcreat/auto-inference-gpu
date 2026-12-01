@@ -78,7 +78,11 @@ INKLING_TILED_PREFILL=1 INKLING_TILED_DECODE=1 python serve_agentic.py \
   --max-sessions 3 --max-context-tokens 65536 --port 8000
 ```
 
-The service binds to loopback. Create a handle with `POST /v1/sessions`. Submit the full tokenized conversation to `POST /v1/sessions/{id}/turns` with `prompt_token_ids`, `max_tokens`, and an optional `stop_token_id`. The response streams `tokens` events followed by `done` with the cache hit count and finish reason, or an `error` event. Closing the connection signals cancellation at the next scheduling boundary. Release the cache with `DELETE /v1/sessions/{id}`.
+The service binds to loopback. Create a handle with `POST /v1/sessions` and submit the first conversation using `prompt_token_ids`, `max_tokens`, and an optional `stop_token_id` to `POST /v1/sessions/{id}/turns`.
+
+The response streams `tokens` events followed by `done` with the committed revision, cache hit count, and finish reason. The committed conversation includes the generated token IDs. For the next tool result, pass only the new `append_token_ids`, the `expected_revision` from the previous turn, and `max_tokens`. A stale retry or a second in-flight turn receives HTTP 409. Use `GET /v1/sessions/{id}` to check the revision, committed token count, and busy status after a transport interruption.
+
+Closing the connection or sending `POST /v1/sessions/{id}/cancel` signals cancellation at the next scheduling boundary. A cancelled turn preserves the last committed revision. Release the cache with `DELETE /v1/sessions/{id}` once the turn has unwound.
 
 ## What the report measures
 
