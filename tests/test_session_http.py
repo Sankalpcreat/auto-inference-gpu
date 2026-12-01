@@ -10,9 +10,10 @@ from types import SimpleNamespace
 
 import httpx
 import uvicorn
+from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 
-from engine.agentic_http import NativeHTTP
+from engine.agentic_http import NativeHTTP, VLLMHTTP
 from engine.session_errors import SessionLimitError
 from serve_agentic import TurnStream, make_app
 
@@ -92,7 +93,26 @@ async def check_idle_disconnect():
 
 def check_loopback():
     pool = FakePool()
-    server = uvicorn.Server(uvicorn.Config(make_app(pool), log_level="error"))
+    app = make_app(pool)
+
+    @app.get("/v1/models")
+    async def models():
+        return {"data": [{"id": "inkling-2-mini", "max_model_len": 64}]}
+
+    @app.post("/v1/completions")
+    async def completions(body: dict):
+        assert body["model"] == "inkling-2-mini" and body["prompt"] == [1, 2, 3]
+        assert body["return_token_ids"] and body["stop_token_ids"] == [99]
+        assert body["stream_options"]["include_usage"]
+        data = [
+            {"choices": [{"token_ids": [57]}]},
+            {"choices": [{"token_ids": [58], "finish_reason": "stop", "stop_reason": 99}]},
+            {"choices": [], "usage": {"prompt_tokens_details": {"cached_tokens": 2}}},
+        ]
+        return StreamingResponse(iter([*(f"data: {json.dumps(item)}\n\n" for item in data),
+                                       "data: [DONE]\n\n"]), media_type="text/event-stream")
+
+    server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         address = f"http://127.0.0.1:{listener.getsockname()[1]}"
@@ -118,6 +138,15 @@ def check_loopback():
                 finally:
                     adapter.close(handle)
                     await adapter.shutdown()
+
+                vllm = VLLMHTTP(SimpleNamespace(service_url=address, served_model="inkling-2-mini"), 64)
+                try:
+                    request = vllm.open()
+                    ids, cached, first, elapsed = await vllm.turn(request, [1, 2, 3], 4, stop_token_id=99)
+                    assert ids == [57, 58, 99] and cached == 2 and request.sent_tokens == 3
+                    assert 0 < first <= elapsed
+                finally:
+                    await vllm.shutdown()
 
             asyncio.run(check_client())
 

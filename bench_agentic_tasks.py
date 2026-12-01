@@ -163,8 +163,9 @@ async def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=("native", "native-http", "vllm"), required=True)
+    parser.add_argument("--backend", choices=("native", "native-http", "vllm", "vllm-http"), required=True)
     parser.add_argument("--service-url", default="http://127.0.0.1:8000")
+    parser.add_argument("--served-model", default="inkling-2-mini")
     parser.add_argument("--contexts", nargs="+", type=int, default=[8000])
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=1)

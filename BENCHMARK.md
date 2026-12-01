@@ -93,6 +93,19 @@ python bench_agentic_tasks.py --backend native-http --service-url http://127.0.0
 
 Use `PYTHONPATH=. python tests/test_session_http.py` to check the HTTP protocol and actual loopback disconnect handling with a deterministic engine double. Use `PYTHONPATH=. python tests/test_session_gpu_http.py --output /tmp/gpu-http.json` against the running server to check GPU-backed retrieval and cancellation.
 
+For a wire-to-wire comparison, stop the native server and start the pinned Inkling-compatible vLLM runtime with the same checkpoint and server context limit.
+
+```bash
+vllm serve /tmp/inkling --served-model-name inkling-2-mini --host 127.0.0.1 \
+  --port 8000 --max-model-len 68100 --max-num-seqs 3 --gpu-memory-utilization 0.95 \
+  --enable-prefix-caching --enable-prompt-tokens-details --limit-mm-per-prompt '{"image":0}' \
+  --speculative-config '{"method":"dspark","num_speculative_tokens":7}'
+python bench_agentic_tasks.py --backend vllm-http --service-url http://127.0.0.1:8000 \
+  --contexts 8000 32000 64000 --concurrency 3 --repeats 3 --output /tmp/vllm-http-tasks.json
+```
+
+The vLLM adapter sends the full tokenized request to its completions endpoint and records the prefix hits reported by the server. Match contexts, concurrency, and token budgets on both HTTP runs. [vLLM streaming token IDs](https://docs.vllm.ai/en/stable/api/vllm/entrypoints/openai/completion/protocol/) · [vLLM serve options](https://docs.vllm.ai/en/latest/cli/serve/)
+
 ## What the report measures
 
 - Cold model load and workload warm-ups are reported separately. CUDA-synchronized medians report time to first token, full-response latency, and decode throughput. Decode time is estimated by subtracting the paired first-token measurement from the full-response measurement. Each workload retains five timing pairs by default.
